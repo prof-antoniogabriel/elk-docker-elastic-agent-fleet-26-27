@@ -1,0 +1,165 @@
+name: soc # Mantiene nombres estables para los volúmenes del SOC.
+# &logging define estas opciones; *logging las reutiliza en cada servicio.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m" # Rotar el archivo de log al alcanzar este tamaño.
+    max-file: "3" # Conservar como máximo tres archivos por contenedor.
+
+services:
+  # Auxiliar puntual: prepara TLS antes del primer arranque.
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    profiles:
+      - tools # Solo se ejecuta al pedir setup explícitamente.
+    user: "0" # Necesario para ajustar propietarios y permisos.
+    network_mode: none # La emisión de certificados es local.
+    entrypoint:
+      - /bin/bash
+      - /scripts/setup-certs.sh
+    volumes:
+      - certs:/usr/share/elasticsearch/config/certs # Conserva la CA y su clave privada.
+      - ./scripts/setup-certs.sh:/scripts/setup-certs.sh:ro
+      - ./certs:/export # Copias que utilizarán los servicios y los agentes.
+    logging: *logging
+
+  # Almacén de los eventos y métricas recogidos en los laboratorios.
+  es01:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    restart: unless-stopped
+    environment:
+      node.name: es01
+      cluster.name: elastic-lab
+      discovery.type: single-node # No busca otros nodos del clúster.
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?Rellena .env}
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "true" # HTTPS para Kibana y agentes.
+      xpack.security.http.ssl.key: certs/es01.key
+      xpack.security.http.ssl.certificate: certs/es01.crt
+      xpack.security.transport.ssl.enabled: "true" # TLS del transporte entre nodos.
+      xpack.security.transport.ssl.key: certs/es01.key
+      xpack.security.transport.ssl.certificate: certs/es01.crt
+      xpack.security.transport.ssl.certificate_authorities: certs/ca.crt
+      xpack.security.transport.ssl.verification_mode: certificate
+      xpack.license.self_generated.type: basic
+    volumes:
+      - ./certs/es01:/usr/share/elasticsearch/config/certs:ro # Solo su material TLS.
+      - esdata01:/usr/share/elasticsearch/data # Datos persistentes del clúster.
+    ports:
+      - "${SOC_BIND_IP:-127.0.0.1}:9200:9200" # IP privada para los agentes de las VMs.
+    mem_limit: 3g
+    healthcheck:
+      # La respuesta sin credenciales confirma que HTTPS ya atiende peticiones.
+      test:
+        - CMD-SHELL
+        - >-
+          curl --silent --cacert config/certs/ca.crt https://localhost:9200 |
+          grep -q 'missing authentication credentials'
+      interval: 10s
+      timeout: 5s
+      retries: 60
+    networks:
+      - lab
+    logging: *logging
+
+  # Interfaz donde el alumno configura Fleet, investiga y crea reglas.
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    restart: unless-stopped
+    depends_on:
+      es01:
+        condition: service_healthy # Espera al endpoint de Elasticsearch.
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PUBLICBASEURL: https://${KIBANA_HOST:-localhost} # URL de acceso a través de Caddy.
+      SERVER_SSL_ENABLED: "true"
+      SERVER_SSL_CERTIFICATE: /usr/share/kibana/config/certs/kibana.crt
+      SERVER_SSL_KEY: /usr/share/kibana/config/certs/kibana.key
+      ELASTICSEARCH_HOSTS: '["https://es01:9200"]'
+      ELASTICSEARCH_USERNAME: kibana_system # Cuenta interna, no la del alumno.
+      ELASTICSEARCH_PASSWORD: ${KIBANA_PASSWORD:?Rellena .env} # Debe coincidir con la fijada en ES.
+      ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES: /usr/share/kibana/config/certs/ca.crt
+      ELASTICSEARCH_SSL_VERIFICATIONMODE: full # Comprueba la CA y el nombre del servidor.
+      # Mantener estas claves al recrear contenedores para conservar los datos cifrados.
+      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: ${ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY:?Rellena .env}
+      XPACK_SECURITY_ENCRYPTIONKEY: ${SECURITY_ENCRYPTIONKEY:?Rellena .env}
+      XPACK_REPORTING_ENCRYPTIONKEY: ${REPORTING_ENCRYPTIONKEY:?Rellena .env}
+    volumes:
+      - ./certs/kibana:/usr/share/kibana/config/certs:ro
+      - kibana-data:/usr/share/kibana/data
+    # El acceso web se publica por Caddy, no directamente por el puerto 5601.
+    mem_limit: 2g
+    networks:
+      - lab
+    logging: *logging
+
+  # Entrada HTTPS a Kibana; gestiona y renueva el certificado del navegador.
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    depends_on:
+      kibana:
+        condition: service_started
+    environment:
+      KIBANA_HOST: ${KIBANA_HOST:-localhost} # Nombre local o dominio público, sin https://.
+    ports:
+      - "${CADDY_BIND:-127.0.0.1}:80:80" # Redirección a HTTPS y validación ACME.
+      - "${CADDY_BIND:-127.0.0.1}:443:443" # Acceso HTTPS del alumno.
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs/ca.crt:/etc/caddy/soc-ca.crt:ro # Confianza en el certificado interno de Kibana.
+      - caddy-data:/data # Certificados, claves y cuenta ACME; conservar este volumen.
+      - caddy-config:/config
+    mem_limit: 256m
+    networks:
+      - lab
+    logging: *logging
+
+  # Gestiona agentes y políticas; los eventos van directamente a Elasticsearch.
+  fleet-server:
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
+    profiles:
+      - fleet # Se arranca después de configurar Fleet en Kibana.
+    user: "0"
+    restart: unless-stopped
+    depends_on:
+      es01:
+        condition: service_healthy
+      kibana:
+        condition: service_started
+    environment:
+      FLEET_SERVER_ENABLE: "true" # Activa el servidor; no añade la integración en Kibana.
+      FLEET_SERVER_ELASTICSEARCH_HOST: https://es01:9200
+      FLEET_SERVER_ELASTICSEARCH_CA: /etc/elastic/certs/ca.crt
+      FLEET_SERVER_SERVICE_TOKEN: ${FLEET_SERVER_SERVICE_TOKEN:-} # Token del asistente de Kibana.
+      FLEET_SERVER_POLICY_ID: ${FLEET_SERVER_POLICY_ID:-} # ID de una política que ya contenga Fleet Server.
+      FLEET_SERVER_CERT: /etc/elastic/fleet/fleet-server.crt
+      FLEET_SERVER_CERT_KEY: /etc/elastic/fleet/fleet-server.key
+      FLEET_SERVER_HOST: 0.0.0.0
+      FLEET_SERVER_PORT: "8220"
+      FLEET_URL: https://fleet-server:8220
+      FLEET_CA: /etc/elastic/certs/ca.crt
+      STATE_PATH: /var/lib/elastic-agent # Identidad y credenciales persistentes.
+    volumes:
+      - fleet-state:/var/lib/elastic-agent
+      - ./certs/ca.crt:/etc/elastic/certs/ca.crt:ro
+      - ./certs/fleet-server:/etc/elastic/fleet:ro
+    mem_limit: 1g
+    ports:
+      - "${SOC_BIND_IP:-127.0.0.1}:8220:8220" # Mismo acceso privado que Elasticsearch.
+    networks:
+      - lab
+    logging: *logging
+
+volumes: # Se conservan con down; down -v los elimina.
+  certs:
+  esdata01:
+  kibana-data:
+  fleet-state:
+  caddy-data:
+  caddy-config:
+
+networks:
+  lab:
+    external: true # Se crea manualmente y la comparten SOC y laboratorios.
+    name: elastic-lab-net

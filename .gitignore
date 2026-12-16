@@ -1,0 +1,20 @@
+# Secretos locales; las plantillas de ejemplo sí se versionan.
+.env
+.env.*
+!.env.example
+
+# Material TLS generado y copias de la configuración anterior.
+/certs/
+/.local-backups/
+
+# Copias locales, incluidas las que llevan fecha o sufijo.
+*.bak
+*.bak.*
+
+# Archivos del sistema y temporales del editor.
+.DS_Store
+*~
+*.swp
+*.swo
+
+lab*/.env.*

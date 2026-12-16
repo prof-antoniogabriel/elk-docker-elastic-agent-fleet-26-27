@@ -1,0 +1,11 @@
+# localhost usa la CA local de Caddy; un dominio público activa ACME.
+{$KIBANA_HOST} {
+	# Mantener HTTPS y verificar el certificado interno de Kibana.
+	reverse_proxy https://kibana:5601 {
+		header_up Host {hostport} # Conservar el dominio que utiliza el navegador.
+		transport http {
+			tls_trust_pool file /etc/caddy/soc-ca.crt # CA que firmó el certificado interno.
+			tls_server_name kibana # Nombre que debe aparecer en ese certificado.
+		}
+	}
+}

@@ -1,0 +1,42 @@
+name: lab01 # Separa los volúmenes de los de otros laboratorios.
+services:
+  # Aplicación estática sobre la que se lanzan las peticiones del ejercicio.
+  lab01-nginx:
+    image: nginx:1.28.2-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8081}:80" # Puerto web local del laboratorio.
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./index.html:/usr/share/nginx/html/index.html:ro
+      - nginx-logs:/var/log/lab # Nginx escribe archivos reales para el agente.
+    networks:
+      - lab
+
+  # La política y las rutas de recogida se configuran manualmente en Fleet.
+  elastic-agent:
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
+    hostname: lab01-agent # Nombre que permite reconocerlo en Fleet.
+    user: "0"
+    restart: unless-stopped
+    environment:
+      FLEET_ENROLL: "1" # Registrar el agente con el token de su política.
+      FLEET_URL: https://fleet-server:8220
+      FLEET_ENROLLMENT_TOKEN: ${FLEET_ENROLLMENT_TOKEN:?Copia el token de LAB01 desde Kibana}
+      FLEET_CA: /etc/elastic/certs/ca.crt # Verificar el certificado de Fleet Server.
+      STATE_PATH: /var/lib/elastic-agent # Conservar identidad y estado de lectura.
+    volumes:
+      - agent-data:/var/lib/elastic-agent
+      - nginx-logs:/var/log/lab:ro # Puede leer los logs, pero no modificarlos.
+      - ../certs/ca.crt:/etc/elastic/certs/ca.crt:ro
+    networks:
+      - lab
+
+volumes: # Se conservan al detener el laboratorio sin -v.
+  agent-data:
+  nginx-logs:
+
+networks:
+  lab:
+    external: true # Misma red que Elasticsearch y Fleet Server.
+    name: elastic-lab-net
