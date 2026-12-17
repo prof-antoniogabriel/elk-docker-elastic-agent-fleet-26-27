@@ -18,4 +18,5 @@
 *.swo
 
 lab*/.env
-!lab*/.env.*
+lab*/.env.*
+!lab*/.env.example
